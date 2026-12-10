@@ -1,4 +1,4 @@
-# BYTE CITY — Night Watch Engine (Rust)
+# BYTE CITY — Night Watch Engine
 
 > **RUET CSE Fest 2K27 | BYTE CITY AI Hackathon (Mission 01 — Online Preliminary)**  
 > A high-performance, deterministic, concurrency-safe real-time banking fraud detection and transaction decision engine built with **Rust**, **Axum 0.7**, **Tokio**, and **SQLite (`rusqlite`)**.
