@@ -1,158 +1,156 @@
-# BYTE CITY — Night Watch Engine
+<div align="center">
 
-> **RUET CSE Fest 2K27 | BYTE CITY AI Hackathon (Mission 01 — Online Preliminary)**  
-> A high-performance, deterministic, concurrency-safe real-time banking fraud detection and transaction decision engine built with **Axum**, **Tokio**, and **SQLite (`rusqlite`)**.
+# 🌃 BYTE CITY — Night Watch Engine
 
----
+**Real-Time Banking Fraud Detection & Transaction Decision Engine**  
+*RUET CSE Fest 2K27 · BYTE CITY AI Hackathon (Mission 01)*
 
-## Table of Contents
+[![Event](https://img.shields.io/badge/RUET%20CSE%20Fest%202K27-BYTE%20CITY-ff2e88?style=for-the-badge)](docs/API.md)
+[![Runtime](https://img.shields.io/badge/Tokio-Async%20Multi--Core-00b4d8?style=for-the-badge)](#system-architecture)
+[![Web](https://img.shields.io/badge/Axum-0.7-6366f1?style=for-the-badge)](#api-documentation)
+[![Storage](https://img.shields.io/badge/SQLite-WAL%20Batched-10b981?style=for-the-badge)](#persistence--lifecycle)
 
-1. [Overview](#overview)
-2. [System Architecture](#system-architecture)
-3. [Component Breakdown](#component-breakdown)
-4. [7-Step Decision Pipeline](#7-step-decision-pipeline)
-5. [API Documentation](#api-documentation)
-6. [Project Structure](#project-structure)
-7. [Environment Variables](#environment-variables)
-8. [Local Development & Testing](#local-development--testing)
-9. [Deployment Guidelines](#deployment-guidelines)
+[API Docs](docs/API.md) · [Architecture](#system-architecture) · [Decision Pipeline](#7-step-decision-pipeline) · [Deployment](#deployment-guidelines)
+
+</div>
 
 ---
 
-## Overview
-
-**Night Watch** processes concurrent streams of simulated banking events across isolated `session_id`s ("nights") and returns synchronous decisions (`APPROVE`, `HOLD`, `DECLINE`, `ACK`) over HTTP within strict latency limits (`<= 8s` per request).
-
-### Core Capabilities
-- **Deterministic English-to-Rule Compiler**: Translates natural-English fraud rules (*Rule Language §1.7* & *§2 Keyword Table*) into executable condition ASTs in sub-millisecond time—no external LLM calls or runtime API latency. Includes resilient per-rule fallback so one unreadable rule never invalidates an entire ruleset.
-- **Complete Fact & Feature Engine**: Computes all **8 built-in facts** and **49 sliding-window / history feature keywords** over `seq`-ordered session history, including events processed prior to `RULES_UPDATE`.
-- **7-Step Banking Ledger & Analyst Verdicts**: Handles money-in (`SALARY_CREDIT`, `REMITTANCE_IN`), money-out (`TRANSFER`, `MFS_CASHOUT`, `CARD_TXN`, `BILL_PAY`), `INTERNAL` rail transfers, Dhaka-clock (`+06:00`) hourly `hold_capacity_per_hour`, irreversible `FREEZE` actions, and `ANALYST_VERDICT` (`FRAUD` / `LEGIT` + `confirmed_fraud`).
-- **Out-of-Order & Messy Delivery Resilience**: Buffers out-of-order events per session using `config.gap_timeout_ms`, drains contiguous sequences immediately upon missing-event arrival, skips timed-out gaps cleanly (`409 STALE_SEQ`), and replays idempotent responses (`409 PAYLOAD_MISMATCH` on conflicting payloads, tolerating `received_at` differences on redelivery).
-- **Multi-Core Concurrency & Batched SQLite WAL Persistence**: Isolates each `session_id` behind its own `Mutex<State>` on Tokio worker threads, while a background flusher writes dirty snapshots in batched SQLite transactions (`FLUSH_INTERVAL_MS`, default `50 ms`) and flushes cleanly on `SIGINT`/`SIGTERM`.
-- **Automatic Session Lifecycle Cleanup**: Periodically sweeps ended (`SESSION_ENDED_TTL_MIN`) and idle (`SESSION_IDLE_TTL_MIN`) sessions to keep memory and disk usage bounded across 48-hour evaluation windows.
+> [!IMPORTANT]
+> Night Watch processes concurrent streams of simulated banking nights per isolated `session_id`, compiles natural-English fraud rules on the fly, recovers out-of-order network deliveries, and returns deterministic synchronous decisions (`APPROVE`, `HOLD`, `DECLINE`, `ACK`) well under the **8-second** per-request SLA.
 
 ---
 
-## System Architecture
+## ✨ Core Capabilities
 
-```text
-                         +-------------------------------+
-                         |     Client / Grader Stream    |
-                         |  (Concurrent Nights, Bursts)  |
-                         +---------------+---------------+
-                                         |
-                               HTTP (GET /health, POST /decide)
-                                         |
-                                         v
-+---------------------------------------------------------------------------------+
-| 1. HTTP Layer (src/app.rs - Axum 0.7)                                           |
-|    - GET /health  --> 200 {"status":"ok"}                                       |
-|    - POST /decide --> Parse raw body as JSON (5 MB limit) -> 400 MALFORMED_JSON |
-+----------------------------------------+----------------------------------------+
-                                         |
-                                         v
-+---------------------------------------------------------------------------------+
-| 2. Request Schema Validator (src/validator.rs)                                  |
-|    - Validates envelope, 15 event types, enums, positive ints, +06:00 timestamps|
-|    - 400 errors (MISSING_FIELD, INVALID_FIELD, UNKNOWN_TYPE) return immediately |
-|      without mutating session state or consuming a seq turn                     |
-+----------------------------------------+----------------------------------------+
-                                         |
-                                         v
-+---------------------------------------------------------------------------------+
-| 3. Session Manager & Per-Night Coordinator (src/session/manager.rs)             |
-|    - Looks up session_id (400 UNKNOWN_SESSION if absent; SESSION_START creates) |
-|    - Acquires per-session Mutex<State> (isolated across sessions)               |
-|    - Checks account membership (400 UNKNOWN_ACCOUNT)                            |
-|    - Idempotency check (ignoring received_at):                                  |
-|        * Stored seq + same payload  --> Replay stored response                  |
-|        * Stored seq + diff payload  --> 409 PAYLOAD_MISMATCH                    |
-|    - Sequence ordering:                                                         |
-|        * seq < next_seq             --> 409 STALE_SEQ                           |
-|        * seq == next_seq            --> Execute, advance next_seq, drain buffer |
-|        * seq > next_seq             --> Buffer in BTreeMap & arm gap_timeout_ms |
-+----------------------------------------+----------------------------------------+
-                                         |
-                                         v
-+---------------------------------------------------------------------------------+
-| 4. Event Processor & Rule Engine (src/compiler/, src/engine/)                   |
-|    - SESSION_START / RULES_UPDATE --> Deterministic English-to-AST Compiler     |
-|    - Non-money / ANALYST_VERDICT  --> Update history / holds / confirmed_fraud  |
-|    - Money events                 --> 7-Step Decision Pipeline                  |
-+----------------------------------------+----------------------------------------+
-                                         |
-                                         v
-+---------------------------------------------------------------------------------+
-| 5. Persistence & Lifecycle Background Tasks (src/session/store.rs, src/app.rs)  |
-|    - Marks session_id dirty in memory                                           |
-|    - Background flusher commits dirty snapshots in batched SQLite WAL txns      |
-|    - Periodic cleanup sweep removes expired ended/idle sessions                 |
-|    - Graceful SIGINT/SIGTERM flushes all dirty sessions before exit             |
-+---------------------------------------------------------------------------------+
+| Capability | What It Solves | Implementation |
+|---|---|---|
+| 🧠 **Deterministic English Compiler** | Translates live *Rule Language §1.7* texts in sub-millisecond time—zero LLM latency, resilient against partial rule failures | [`src/compiler/parser.rs`](src/compiler/parser.rs) |
+| 📊 **Complete Fact & Feature Engine** | Evaluates all **8 built-in facts** & **49 sliding-window features** over `seq`-ordered history (including pre-`RULES_UPDATE` events) | [`src/engine/features.rs`](src/engine/features.rs) |
+| 🏦 **7-Step Banking Ledger** | Enforces money-in, frozen accounts, available balance, Dhaka-hour `hold_capacity_per_hour`, `INTERNAL` transfers, & `ANALYST_VERDICT` | [`src/engine/ledger.rs`](src/engine/ledger.rs) |
+| 🔀 **Out-of-Order & Idempotency** | Buffers early `seq`s up to `config.gap_timeout_ms`, drains contiguous waves, flags `409 STALE_SEQ`, & replays duplicates | [`src/session/manager.rs`](src/session/manager.rs) |
+| ⚡ **Multi-Core + Batched WAL** | Per-session `Mutex<State>` across Tokio worker threads + batched 50 ms SQLite WAL flushes & graceful `SIGINT`/`SIGTERM` drain | [`src/session/store.rs`](src/session/store.rs) |
+| 🧹 **48-Hour Lifecycle Safety** | Background sweep evicts expired ended/idle sessions to keep memory & disk bounded across long evaluation runs | [`src/app.rs`](src/app.rs) |
+
+---
+
+## 🏗️ System Architecture
+
+```mermaid
+flowchart TB
+    Client(["🌐 Grader / Client Stream<br/>(Concurrent Nights · 30-Req Bursts)"])
+
+    subgraph HTTP["1. HTTP & Validation Layer"]
+        Router["Axum Router (src/app.rs)<br/>GET /health · POST /decide (5 MB limit)"]
+        Validator["Schema Validator (src/validator.rs)<br/>15 Event Types · Enums · +06:00 Timestamps"]
+    end
+
+    subgraph Coord["2. Per-Session Coordinator (src/session/manager.rs)"]
+        Lookup{"Session Exists?"}
+        Lock["Per-Night Mutex<State><br/>(Parallel Across Nights)"]
+        Idem{"Idempotency & Seq Check"}
+        Buffer["OOO BTreeMap Buffer<br/>+ gap_timeout_ms Timer"]
+    end
+
+    subgraph Core["3. Compiler & Decision Engine"]
+        Compiler["English-to-AST Compiler<br/>(src/compiler/parser.rs)"]
+        Features["8 Facts & 49 Features<br/>(src/engine/features.rs)"]
+        Ledger["7-Step Decision Pipeline<br/>(src/engine/ledger.rs)"]
+    end
+
+    subgraph Persist["4. Batched Persistence & Cleanup"]
+        Dirty["Dirty Session Set"]
+        Flusher["SQLite WAL Flusher<br/>(Every 50 ms + Shutdown)"]
+        Sweeper["TTL Session Sweeper<br/>(Ended / Idle Cleanup)"]
+    end
+
+    Client -->|HTTP JSON| Router
+    Router -->|400 MALFORMED_JSON| Client
+    Router --> Validator
+    Validator -->|400 Validation Error<br/>No State / Seq Mutated| Client
+    Validator --> Lookup
+    Lookup -->|400 UNKNOWN_SESSION| Client
+    Lookup -->|SESSION_START / Found| Lock
+    Lock --> Idem
+    Idem -->|Duplicate| Client
+    Idem -->|409 PAYLOAD_MISMATCH / STALE_SEQ| Client
+    Idem -->|seq > next_seq| Buffer
+    Buffer -->|Drains on Gap Fill / Timeout| Core
+    Idem -->|seq == next_seq| Core
+    Compiler --> Ledger
+    Features --> Ledger
+    Ledger -->|200 Decision / 422| Client
+    Ledger --> Dirty
+    Dirty --> Flusher
+    Sweeper --> Lock
+```
+
+### Out-of-Order & Idempotency Flow
+
+```mermaid
+sequenceDiagram
+    participant G as Grader
+    participant M as Session Coordinator
+    participant E as Engine & Ledger
+
+    G->>M: POST /decide (seq=4, arrives early)
+    Note over M: seq > next_seq (3)<br/>Buffer seq=4 & start gap_timeout_ms (1500 ms)
+    G->>M: POST /decide (seq=3, arrives in 80 ms)
+    M->>E: Execute seq=3
+    E-->>M: 200 Response (seq=3)
+    M->>E: Drain contiguous seq=4
+    E-->>M: 200 Response (seq=4)
+    M-->>G: Return seq=3 & seq=4 responses
+    G->>M: POST /decide (seq=3, retry with new received_at)
+    M-->>G: Replay exact stored 200 response for seq=3
 ```
 
 ---
 
-## Component Breakdown
+## ⚙️ 7-Step Decision Pipeline
 
-### 1. HTTP & Validation Layer (`src/app.rs`, `src/validator.rs`)
-- Parses raw request bytes as JSON regardless of `Content-Type` header (`400 MALFORMED_JSON` on invalid JSON or non-object payloads).
-- Enforces strict schema validation across all **15 event types** (`MISSING_FIELD` for absent/`null` required fields, `INVALID_FIELD` for type/enum/range/timestamp violations, `UNKNOWN_TYPE` for unrecognized event types).
-- All `400` validation errors are stateless: they never mutate balances, never store responses, and never consume a `seq` slot.
+Every valid, non-duplicate money event flows through [`src/engine/ledger.rs`](src/engine/ledger.rs) in strict order:
 
-### 2. Per-Session Coordinator & Out-of-Order Engine (`src/session/manager.rs`, `src/canonical.rs`)
-- **Session Isolation**: `Manager` maps `session_id -> Arc<Coordinator>`. Each `Coordinator` owns its own `Mutex<State>`, allowing different nights to execute in parallel across all CPU cores.
-- **Canonical Payload Comparison**: `canonical.rs` serializes JSON with sorted keys and strips `received_at` when hashing/comparing payloads for duplicate detection—ensuring redeliveries with updated `received_at` replay identically while real payload changes return `409 PAYLOAD_MISMATCH`.
-- **Gap Buffering & Timer**: When `seq > next_seq`, the request suspends on a Tokio `oneshot` channel while buffered in a `BTreeMap<i64, Pending>`. Missing slots `next_seq..seq` receive a deadline of `now + config.gap_timeout_ms`. When a gap times out, `next_seq` advances past the missing `seq` (which becomes `409 STALE_SEQ` if it arrives later) and contiguous buffered events drain immediately in `seq` order.
+```text
+  [1] Money In? (SALARY_CREDIT / REMITTANCE_IN)
+       └─► Credit available_balance (even if frozen) ──► APPROVE ["NONE"]
+  [2] Account Frozen?
+       └─► DECLINE ["ACCOUNT_FROZEN"]
+  [3] Available Balance < Amount?
+       └─► DECLINE ["INSUFFICIENT_FUNDS"]
+  [4] Live Ruleset Evaluation (Priority asc, tie-break by id code-point)
+       └─► Compute only facts/features read by enabled rules
+       └─► Winning severity: DECLINE > HOLD > APPROVE (stop=true halts chain)
+  [5] Hold Capacity Check (Dhaka +06:00 hour)
+       └─► If HOLD & capacity exhausted ──► override to APPROVE ["HOLD_CAPACITY_EXCEEDED"]
+  [6] Freeze Action
+       └─► If final DECLINE & matched DECLINE rule has freeze=true ──► FREEZE account
+  [7] Apply Ledger & Store
+       └─► APPROVE: debit sender (+ credit receiver if INTERNAL)
+       └─► HOLD: reserve funds, increment hour capacity, record OPEN hold
+       └─► DECLINE: no balance change
+```
 
-### 3. Deterministic Rule Compiler (`src/compiler/parser.rs`, `src/compiler/keywords.rs`)
-- Compiles natural-English rule texts following *Rule Language §1.7* into an AST (`All`, `Any`, `Not`, `Leaf { fact, op, value }`) without external API calls.
-- Supports strict JSON types (`"the number 1"` vs `true`), Unicode NFC `contains_any` string matching, Bangla/Unicode quoted literals, empty lists/groups, `is_missing`, `in`/`not_in`, `eq`/`neq`, and numeric comparisons (`gt`, `gte`, `lt`, `lte`) using 64-bit integers (`i64`).
-- Sorts rules by ascending `priority`, breaking ties by ascending `id` code-point order.
-- Unknown facts or unconfigured time windows map to missing facts (`null`) rather than failing compilation.
-
-### 4. Fact & Feature Engine (`src/engine/features.rs`, `src/engine/evaluator.rs`, `src/engine/ruleset.rs`)
-- Computes only the built-in facts and `f.*` features referenced by **enabled** rules in the active ruleset.
-- Scans `seq`-ordered session history (including events from before the latest `RULES_UPDATE`) over exact inclusive `[t - W, t]` minute windows and Dhaka (`+06:00`) calendar days.
-- Combines matched rules using severity precedence (`DECLINE > HOLD > APPROVE`), collects `reason_codes` in evaluation order exclusively from matched rules whose decision matches the winning decision, and sets `freeze_candidate` when a winning `DECLINE` rule specifies `freeze`.
-
-### 5. Batched SQLite WAL Persistence & Cleanup (`src/session/store.rs`, `src/session/snapshot.rs`)
-- Opens SQLite with `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, and `PRAGMA busy_timeout = 5000`.
-- Instead of blocking every HTTP request on a synchronous disk write, `Coordinator` marks the `session_id` dirty; a background task flushes all dirty snapshots in a single SQLite transaction every `FLUSH_INTERVAL_MS` (default `50 ms`).
-- On `SIGINT`/`SIGTERM`, the server stops accepting new requests, drains in-flight work, and flushes all remaining dirty sessions before exiting.
-- On startup, `Store::load_all()` restores persisted sessions and re-arms coordinators automatically.
+> [!TIP]
+> **Analyst Verdicts (`ANALYST_VERDICT`)**: A `FRAUD` verdict on any `TRANSFER` permanently flags `counterparty.confirmed_fraud = true` for future transfers to that payee. On an `OPEN` hold, `FRAUD` releases reserved funds back to the sender, while `LEGIT` captures them (and credits the receiver on `INTERNAL` transfers).
 
 ---
 
-## 7-Step Decision Pipeline
+## 📖 API Documentation
 
-Every valid, non-duplicate money event goes through `src/engine/ledger.rs` in strict order:
+Full endpoint specifications, request envelopes, all **15 event types**, response schemas, and all **9 error codes** (`400`, `409`, `422`) are documented in **[docs/API.md](docs/API.md)**.
 
-1. **Money Coming In (`SALARY_CREDIT`, `REMITTANCE_IN`)**: Immediately credits `available_balance` (even if frozen) and returns `APPROVE` with `["NONE"]`.
-2. **Frozen Account Check**: If `account_id` is frozen, declines immediately with `["ACCOUNT_FROZEN"]`.
-3. **Funds Check**: If `available_balance < amount`, declines immediately with `["INSUFFICIENT_FUNDS"]`.
-4. **Rule Engine**: Evaluates the live compiled ruleset against computed facts and features.
-5. **Hold Capacity**: If decision is `HOLD` and `holds_by_hour[dhaka_hour] >= hold_capacity_per_hour`, overrides decision to `APPROVE` and `reason_codes` to `["HOLD_CAPACITY_EXCEEDED"]` (preserving `matched_rules`). Capacity is never refunded on resolution.
-6. **Freeze Action**: If final decision is `DECLINE` and any matched `DECLINE` rule has `freeze: true`, emits `{"type":"FREEZE","account_id":...}` in `actions` and permanently freezes the account for the night.
-7. **Apply & Store**:
-   - `APPROVE`: Debits sender `available_balance`; if `TRANSFER` with `rail == "INTERNAL"`, immediately credits receiver `available_balance`.
-   - `HOLD`: Moves `amount` from `available_balance` to `reserved`, increments the Dhaka hour hold counter, and records an `OPEN` hold.
-   - `DECLINE`: Leaves balances unchanged.
-   - Appends event to `history`, sets `balance_after`, and stores the response under `seq`.
-
-**Analyst Verdicts (`ANALYST_VERDICT`)**:
-- If `verdict == "FRAUD"` on a `TRANSFER`, permanently marks `counterparty.account_id` in `confirmed_fraud_payees` (`counterparty.confirmed_fraud = true` for future transfers).
-- If `ref_seq` points to an `OPEN` hold: `FRAUD` releases `reserved` back to `available_balance`; `LEGIT` captures `reserved` and credits the receiver on `INTERNAL` transfers.
+| Endpoint | Method | Success Response |
+|---|---|---|
+| `/health` | `GET` | `200 {"status":"ok"}` |
+| `/decide` | `POST` | `200` Decision JSON (`APPROVE` / `HOLD` / `DECLINE` / `ACK`) or `400`/`409`/`422` `{"error":"<CODE>"}` |
 
 ---
 
-## API Documentation
+## 📁 Project Structure
 
-Full endpoint specifications, request/response schemas, all 15 event types, and all 9 error codes are documented in **[docs/API.md](docs/API.md)**.
-
----
-
-## Project Structure
+<details>
+<summary><strong>Click to expand repository layout</strong></summary>
 
 ```text
 bytecity-night-watch-rs/
@@ -160,7 +158,7 @@ bytecity-night-watch-rs/
 │   └── API.md                  # Full HTTP API & Schema Reference
 ├── src/
 │   ├── main.rs                 # Server bootstrap, Tokio runtime & graceful shutdown
-│   ├── lib.rs                  # Library exports
+│   ├── lib.rs                  # Library crate exports
 │   ├── app.rs                  # Axum router (GET /health, POST /decide) & background tasks
 │   ├── types.rs                # Event, response, rule AST, and domain models
 │   ├── validator.rs            # Schema, enum, positive-int & +06:00 timestamp validation
@@ -189,49 +187,43 @@ bytecity-night-watch-rs/
 └── Dockerfile
 ```
 
+</details>
+
 ---
 
-## Environment Variables
+## 🔧 Environment Variables
 
-| Variable | Default | Description |
+| Variable | Default | Purpose |
 |---|---|---|
 | `PORT` | `3000` | HTTP listen port |
 | `HOST` | `0.0.0.0` | Network interface bind address |
-| `DB_PATH` | `data/night-watch.db` | SQLite database file path (`:memory:` for in-memory mode) |
-| `FLUSH_INTERVAL_MS` | `50` | Interval (ms) for batched SQLite snapshot flushes |
-| `SESSION_ENDED_TTL_MIN` | `30` | Minutes to retain a session after `SESSION_END` for duplicate replay |
-| `SESSION_IDLE_TTL_MIN` | `180` | Minutes to retain an idle session before cleanup |
-| `SESSION_SWEEP_INTERVAL_MIN` | `5` | Background cleanup sweep interval in minutes (`0` disables) |
+| `DB_PATH` | `data/night-watch.db` | SQLite WAL file path (`:memory:` for in-memory) |
+| `FLUSH_INTERVAL_MS` | `50` | Batched SQLite flush cadence in milliseconds |
+| `SESSION_ENDED_TTL_MIN` | `30` | Minutes to retain ended sessions for duplicate replay |
+| `SESSION_IDLE_TTL_MIN` | `180` | Minutes before idle sessions are swept |
+| `SESSION_SWEEP_INTERVAL_MIN` | `5` | Background cleanup sweep interval (`0` disables) |
 
 ---
 
-## Local Development & Testing
-
-**Prerequisites:** Rust toolchain (`rustup` / `cargo`, edition 2021).
+## 🧪 Local Development & Testing
 
 ```bash
 # Run all unit, compiler golden, Night 0, and clarification tests
 cargo test
 
-# Build optimized release binary (LTO + opt-level 3)
+# Build optimized release binary (opt-level 3 + LTO)
 cargo build --release
 
-# Run server locally
+# Start the server
 PORT=3000 DB_PATH=data/night-watch.db ./target/release/night-watch
-```
-
-Verify health locally:
-```bash
-curl -s http://127.0.0.1:3000/health
-# {"status":"ok"}
 ```
 
 ---
 
-## Deployment Guidelines
+## 🚀 Deployment Guidelines
 
-### 1. Containerized Deployment (Docker)
-The included multi-stage [`Dockerfile`](Dockerfile) builds a static-linked release binary on `rust:1-slim` and runs it on a minimal `debian:bookworm-slim` image with `/app/data` configured as a persistent volume.
+### Option A — Docker (Recommended)
+The multi-stage [`Dockerfile`](Dockerfile) compiles an LTO release binary and runs it on `debian:bookworm-slim` with `/app/data` mounted for SQLite WAL persistence:
 
 ```bash
 docker build -t night-watch .
@@ -247,27 +239,26 @@ docker run -d \
   night-watch
 ```
 
-### 2. Cloud PaaS (Render / Railway / Fly.io)
-1. Connect this GitHub repository and select **Docker** as the runtime (uses `Dockerfile` automatically).
-2. Attach a **Persistent Disk / Volume** mounted at `/app/data` so SQLite WAL state survives restarts.
-3. Set environment variables:
-   - `HOST=0.0.0.0`
-   - `DB_PATH=/app/data/night-watch.db`
-   - `FLUSH_INTERVAL_MS=50`
-   - `PORT` (provided automatically by the platform, or `3000`).
-4. Configure the platform health check path to `/health` (returns `200 {"status":"ok"}`).
-5. Ensure the service is on an always-on instance (no sleep/scale-to-zero during the 48-hour evaluation window).
+### Option B — Cloud PaaS (Render · Railway · Fly.io)
+1. Deploy directly from this repository using the **Docker** runtime.
+2. Mount a **Persistent Volume** at `/app/data` and set `DB_PATH=/app/data/night-watch.db`.
+3. Set `HOST=0.0.0.0` and `FLUSH_INTERVAL_MS=50`.
+4. Set the health check path to `/health` (expects `200 {"status":"ok"}`).
+5. Keep the instance **always-on** (no sleep/scale-to-zero) for the full 48-hour evaluation window.
 
-### 3. VPS + HTTPS Reverse Proxy (Caddy / Nginx)
-If deploying on a Linux VPS, expose the container over HTTPS using **Caddy** (automatic Let's Encrypt TLS):
+### Option C — VPS + HTTPS Reverse Proxy (Caddy / Nginx)
 
+<details>
+<summary><strong>Caddy & Nginx TLS Configuration Snippets</strong></summary>
+
+**Caddy (automatic Let's Encrypt HTTPS):**
 ```caddyfile
 your-domain.example.com {
     reverse_proxy 127.0.0.1:3000
 }
 ```
 
-Or **Nginx** with Certbot:
+**Nginx:**
 ```nginx
 server {
     listen 443 ssl http2;
@@ -286,8 +277,10 @@ server {
 }
 ```
 
-### 4. Production Readiness Checklist
-- [ ] `GET https://<your-domain>/health` returns HTTP `200` with `{"status":"ok"}` within 90s.
-- [ ] Persistent storage is mounted at `/app/data` (`DB_PATH=/app/data/night-watch.db`).
-- [ ] `POST https://<your-domain>/decide` accepts JSON payloads and returns expected `200`/`400`/`409` responses under 8s.
-- [ ] Container restart policy is set (`--restart unless-stopped`) and service remains up for the full 48-hour evaluation window.
+</details>
+
+### Production Readiness Checklist
+- [ ] `GET https://<your-domain>/health` returns `200 {"status":"ok"}` within 90s
+- [ ] Persistent volume mounted at `/app/data` (`DB_PATH=/app/data/night-watch.db`)
+- [ ] `POST https://<your-domain>/decide` responds cleanly under 8s
+- [ ] Restart policy (`--restart unless-stopped`) enabled for 48-hour uptime
