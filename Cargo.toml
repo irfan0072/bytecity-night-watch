@@ -1,0 +1,27 @@
+[package]
+name = "night-watch"
+version = "1.0.0"
+edition = "2021"
+description = "BYTE CITY Night Watch - real-time banking fraud rule engine (Rust port)"
+
+[[bin]]
+name = "night-watch"
+path = "src/main.rs"
+
+[lib]
+name = "night_watch"
+path = "src/lib.rs"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+fancy-regex = "0.13"
+unicode-normalization = "0.1"
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
