@@ -58,7 +58,8 @@ pub fn evaluate_ruleset(rs: &CompiledRuleset, ctx: &EvalContext) -> RulesetResul
         .to_string();
 
     let mut reasons: Vec<String> = Vec::new();
-    for r in &matched {
+    // Organizer clarification: reasons come only from matched rules whose decision is the winning one.
+    for r in matched.iter().filter(|r| r.then.decision == decision) {
         if r.then.reason != "NONE" && !reasons.contains(&r.then.reason) {
             reasons.push(r.then.reason.clone());
         }

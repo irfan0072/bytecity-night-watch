@@ -294,7 +294,15 @@ impl Manager {
             Ok(h) => h,
             Err(e) => return HttpResult::err(&e),
         };
-        let canonical = canonical_json(&body);
+        // Organizer clarification: a duplicate may differ only in received_at, so it is left out of the comparison.
+        let canonical = match &body {
+            Value::Object(map) => {
+                let mut m = map.clone();
+                m.remove("received_at");
+                canonical_json(&Value::Object(m))
+            }
+            other => canonical_json(other),
+        };
         let coord = if head.typ == "SESSION_START" {
             match self.session_start(&head.session_id, &body, &canonical) {
                 Ok(r) => return r,
